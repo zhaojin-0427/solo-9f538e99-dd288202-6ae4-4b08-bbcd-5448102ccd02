@@ -499,16 +499,21 @@ def _retained_original_plan(spec: GraphSpec, reason: str) -> dict[str, Any]:
     }
 
 
-def build_plan(spec: GraphSpec, objective: str = "changes") -> dict[str, Any]:
-    """计算推荐方案，并同时给出两种排序口径下的最优解用于对照。
+def build_plan_from_candidates(
+    spec: GraphSpec,
+    candidates: list[Candidate],
+    objective: str = "changes",
+) -> dict[str, Any]:
+    """基于一轮已穷举的候选集合，按指定口径组装响应。
 
-    ``objective="changes"``：换牌数最少；换牌数相同时取最远步行距离更短者。
-    ``objective="distance"``：最远步行距离最短；距离相同时取换牌数更少者。
+    并发合并（``app.coordinator``）时，同一张图只做一次
+    :func:`enumerate_candidates`，不同 objective 的请求各自调用本函数，
+    因此每笔请求拿到的都是“按自己所选口径、原本会得到的方案”
+    （排序/兜底规则与 :func:`build_plan` 完全一致）。
     """
     if objective not in ("changes", "distance"):
         raise GraphError(f"未知 objective：{objective!r}（支持 changes / distance）")
 
-    candidates = enumerate_candidates(spec)
     if not candidates:
         return _retained_original_plan(
             spec,
@@ -544,3 +549,17 @@ def build_plan(spec: GraphSpec, objective: str = "changes") -> dict[str, Any]:
         "传 objective=distance 可改为按【最远步行距离最短】排序，距离相同时以换牌数更少兜底。"
     )
     return plan
+
+
+def build_plan(spec: GraphSpec, objective: str = "changes") -> dict[str, Any]:
+    """计算推荐方案，并同时给出两种排序口径下的最优解用于对照。
+
+    ``objective="changes"``：换牌数最少；换牌数相同时取最远步行距离更短者。
+    ``objective="distance"``：最远步行距离最短；距离相同时取换牌数更少者。
+
+    并发场景请走 :mod:`app.coordinator` 合并同一图的
+    :func:`enumerate_candidates` 搜索，再用
+    :func:`build_plan_from_candidates` 按口径组装。
+    """
+    candidates = enumerate_candidates(spec)
+    return build_plan_from_candidates(spec, candidates, objective)

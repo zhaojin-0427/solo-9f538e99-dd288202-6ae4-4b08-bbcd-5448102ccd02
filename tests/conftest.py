@@ -12,9 +12,12 @@ def client(tmp_path, monkeypatch):
 
     from fastapi.testclient import TestClient
 
-    from app import storage
+    from app import coordinator, storage
     from app.main import app
 
+    # 每个用例使用干净的同图合并注册表与计数，避免单例跨用例串扰。
+    coordinator.coordinator.reset()
     storage.init_db()
     with TestClient(app) as test_client:
         yield test_client
+    coordinator.coordinator.reset()

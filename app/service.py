@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from . import graph, storage
+from . import coordinator, graph, storage
 from .models import GraphRequest
 
 
@@ -48,9 +48,62 @@ def spec_from_request(req: GraphRequest) -> graph.GraphSpec:
         raise ApiError(400, "invalid_graph", f"图数据校验失败：{exc}") from exc
 
 
-def create_session(req: GraphRequest, objective: str) -> dict[str, Any]:
+def plan_for_spec(
+    spec: graph.GraphSpec,
+    objective: str,
+    wait_timeout: float | None = None,
+) -> dict[str, Any]:
+    """对已校验的图执行合并搜索并按口径组装方案。
+
+    超时/求解失败在此翻译成统一的 :class:`ApiError`；超时路径不会写任何库，
+    因此 ``POST /sessions`` 调用本函数超时后绝不会替该请求建单。
+    """
+    try:
+        candidates = coordinator.coordinator.get_candidates(spec, wait_timeout)
+    except coordinator.PlanWaitTimeout as exc:
+        raise ApiError(
+            504,
+            "plan_wait_timeout",
+            f"同图换牌候选搜索在 {exc.timeout:g} 秒等待时限内未完成，本笔请求已按超时退回；"
+            "共享搜索轮次仍在继续，同图的其他请求不受影响，稍后重试可直接接续本轮结果。",
+            wait_timeout_seconds=exc.timeout,
+            graph_key=exc.key[:16],
+            retryable=True,
+            timeout_scope="this_request_only",
+        ) from exc
+    except coordinator.PlanSearchFailed as exc:
+        raise ApiError(
+            500,
+            "plan_search_failed",
+            f"同图换牌候选搜索求解失败：{exc.cause}；该轮已结束并摘除，同图请求现在可以重新开算。",
+            graph_key=exc.key[:16],
+            retryable=True,
+        ) from exc
+
+    try:
+        return graph.build_plan_from_candidates(spec, candidates, objective)
+    except graph.GraphError as exc:  # 正常由 FastAPI Literal 拦截，这里兜底
+        raise ApiError(400, "invalid_objective", f"排序口径无效：{exc}") from exc
+
+
+def plan_from_request(
+    req: GraphRequest,
+    objective: str,
+    wait_timeout: float | None = None,
+) -> dict[str, Any]:
+    """规划用例：校验请求体后走合并搜索（``POST /api/v1/plan`` 使用）。"""
+    return plan_for_spec(spec_from_request(req), objective, wait_timeout)
+
+
+def create_session(
+    req: GraphRequest,
+    objective: str,
+    wait_timeout: float | None = None,
+) -> dict[str, Any]:
+    # 先拿到本口径方案（可能在等待时限上超时并在此抛出，此时尚未触碰 SQLite），
+    # 成功后才生成会话并各自入库 —— 合并搜索只共享候选，不共享开单。
     spec = spec_from_request(req)
-    plan = graph.build_plan(spec, objective)
+    plan = plan_for_spec(spec, objective, wait_timeout)
     sid = storage.new_session_id()
     storage.create_session(
         session_id=sid,
@@ -59,6 +112,11 @@ def create_session(req: GraphRequest, objective: str) -> dict[str, Any]:
         plan=plan,
     )
     return get_session(sid)
+
+
+def coordinator_stats() -> dict[str, Any]:
+    """同图搜索合并的运行状态与计数（供 /api/v1/coordinator/stats 核对）。"""
+    return coordinator.coordinator.stats_snapshot()
 
 
 def _load_session(session_id: str) -> tuple[Any, graph.GraphSpec, dict[str, Any]]:

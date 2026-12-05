@@ -12,11 +12,45 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 
-from fastapi import FastAPI, Query
+from fastapi import Depends, FastAPI, Header, Query
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from . import examples, service, storage
 from .models import ConfirmChangeIn, GraphRequest, SealRequestIn
+
+
+def resolve_wait_timeout(
+    wait_timeout: float | None = Query(
+        default=None,
+        ge=0,
+        le=600,
+        description=(
+            "等待【同图合并候选搜索】出方案的最长秒数（浮点）。超时仅本请求返回 "
+            "504 plan_wait_timeout，共享搜索轮次继续、不替本请求建单；不传则一直"
+            "等到本轮完成（与旧版同步行为一致）。也可用别名 timeout 或请求头 "
+            "X-Plan-Wait-Timeout 指定；query 的 wait_timeout 优先级最高。"
+        ),
+    ),
+    timeout: float | None = Query(
+        default=None,
+        ge=0,
+        le=600,
+        description="wait_timeout 的别名（秒），方便脚本/命令行使用。",
+    ),
+    x_plan_wait_timeout: float | None = Header(
+        default=None,
+        ge=0,
+        le=600,
+        alias="X-Plan-Wait-Timeout",
+        description="通过请求头指定等待时限（秒）；优先级低于 wait_timeout/timeout 查询参数。",
+    ),
+) -> float | None:
+    """统一解析调用方指定的等方案时限（query > query 别名 > header）。"""
+    if wait_timeout is not None:
+        return wait_timeout
+    if timeout is not None:
+        return timeout
+    return x_plan_wait_timeout
 
 
 @asynccontextmanager
@@ -93,11 +127,15 @@ def get_examples() -> dict[str, Any]:
 @app.post(
     "/api/v1/plan",
     tags=["规划"],
-    summary="计算换牌方案（不落库）",
+    summary="计算换牌方案（不落库；同图并发请求合并为一轮搜索）",
     description=(
         "穷举全部合法箭头组合并返回推荐方案、两种排序口径的对照、"
         "每块牌的新指向、换牌数、最远步行距离与可执行的安全换序。"
-        "无解时 feasible=false 并留用原牌。"
+        "无解时 feasible=false 并留用原牌。\n\n"
+        "单进程内，图输入相同的并发请求只做一轮候选搜索，"
+        "各请求仍按自己的 objective 返回对应口径的原方案。"
+        "可用 `wait_timeout`（或 `timeout` / `X-Plan-Wait-Timeout`）限定等待时限；"
+        "超时返回 504 `plan_wait_timeout`，只退回本请求，共享轮次继续服务同图其他请求与重试。"
     ),
 )
 def create_plan(
@@ -106,9 +144,18 @@ def create_plan(
         default="changes",
         description="changes=换牌数最少（默认，同数取距离短）；distance=最远步行距离最短（同距取换牌少）",
     ),
+    wait_timeout: float | None = Depends(resolve_wait_timeout),
 ) -> dict[str, Any]:
-    spec = service.spec_from_request(req)
-    return service.graph.build_plan(spec, objective)
+    return service.plan_from_request(req, objective, wait_timeout)
+
+
+@app.get(
+    "/api/v1/coordinator/stats",
+    tags=["规划"],
+    summary="查看单进程同图搜索合并状态与计数（核对并发去重/超时/缓存）",
+)
+def coordinator_stats() -> dict[str, Any]:
+    return service.coordinator_stats()
 
 
 # ---------------------------------------------------------------------------
@@ -119,13 +166,21 @@ def create_plan(
 @app.post(
     "/api/v1/sessions",
     tags=["现场作业"],
-    summary="创建封廊换牌作业会话（图与现场箭头写入 SQLite）",
+    summary="创建封廊换牌作业会话（图与现场箭头写入 SQLite；同图合并搜索）",
+    description=(
+        "与 `/api/v1/plan` 共用单进程同图搜索合并：并发的同图开单请求只跑一轮候选搜索，"
+        "但每笔请求按自己的 objective 拿到方案后**各自入库**为独立会话。\n\n"
+        "`wait_timeout` 限定等待共享方案的时限：超时返回 504 `plan_wait_timeout`，"
+        "且**不会创建会话**（迟到的方案不能替这笔请求建单）；同图其他等待请求不受影响，"
+        "稍后用相同图重试可接续已完成的轮次/缓存。"
+    ),
 )
 def create_session(
     req: GraphRequest,
     objective: Literal["changes", "distance"] = Query(default="changes"),
+    wait_timeout: float | None = Depends(resolve_wait_timeout),
 ) -> dict[str, Any]:
-    return service.create_session(req, objective)
+    return service.create_session(req, objective, wait_timeout)
 
 
 @app.get("/api/v1/sessions", tags=["现场作业"], summary="列出全部作业会话")

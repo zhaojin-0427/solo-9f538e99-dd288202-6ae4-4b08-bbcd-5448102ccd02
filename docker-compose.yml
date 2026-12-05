@@ -8,6 +8,12 @@ services:
     environment:
       # SQLite 数据库放在挂载卷中，容器重建后现场箭头与审计记录仍在
       - SIGN_DB_PATH=/app/data/signs.db
+      # 同图搜索合并缓存窗口（秒）与每轮等待超时默认行为均无需配置；
+      # 仅在需要稳定演示“等待超时/重试接续”时，用
+      #   PLAN_SEARCH_DELAY_SECONDS=1.2 docker compose up --build
+      # 给每轮候选搜索加一个确定性慢缝隙（默认 0，零额外延迟）。
+      - PLAN_SEARCH_DELAY_SECONDS=${PLAN_SEARCH_DELAY_SECONDS:-0}
+      - PLAN_CACHE_TTL_SECONDS=${PLAN_CACHE_TTL_SECONDS:-300}
     volumes:
       - ./data:/app/data
     restart: unless-stopped
