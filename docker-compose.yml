@@ -1,0 +1,13 @@
+services:
+  museum-signs:
+    build: .
+    image: museum-corridor-signs:1.0.0
+    container_name: museum-corridor-signs
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在挂载卷中，容器重建后现场箭头与审计记录仍在
+      - SIGN_DB_PATH=/app/data/signs.db
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
